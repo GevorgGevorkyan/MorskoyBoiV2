@@ -1,6 +1,6 @@
 import 'models/game.dart';
 
-void main() {
-  Game.startGame();
+Future<void> main() async {
+  await Game.startGame();
 }
 

@@ -1,6 +1,10 @@
 import 'dart:io';
+import 'dart:async';
 import '../models/player.dart';
 import '../models/ship.dart';
+import '../services/game_event_service.dart';
+import '../services/player_file_service.dart';
+import '../services/isolate_service.dart';
 
 /// Основной класс игры
 class Game {
@@ -9,6 +13,8 @@ class Game {
   Player? currentPlayer;
   Player? opponent;
   final int boardSize;
+  final GameEventService eventService = GameEventService();
+  StreamSubscription<GameEvent>? _eventSubscription;
 
   // Конфигурация кораблей в зависимости от размера поля
   static Map<int, List<Map<String, dynamic>>> shipConfigs = {
@@ -42,6 +48,19 @@ class Game {
     player2 = Player(name: player2Name, boardSize: boardSize);
     currentPlayer = player1;
     opponent = player2;
+    
+    // Подписка на события игры
+    _eventSubscription = eventService.subscribeToEvents((event) {
+      // Можно добавить логирование событий
+      // print('Событие: ${event.message}');
+    });
+  }
+
+  /// Освобождение ресурсов
+  void dispose() {
+    _eventSubscription?.cancel();
+    eventService.dispose();
+    IsolateService.dispose();
   }
 
   /// Очистка консоли
@@ -49,8 +68,8 @@ class Game {
     print('\x1B[2J\x1B[0;0H');
   }
 
-  /// Выбор размера поля
-  static int? selectBoardSize() {
+  /// Выбор размера поля (асинхронный)
+  static Future<int?> selectBoardSize() async {
     print('Выберите размер игрового поля:');
     print('1. 10x10 (стандартный)');
     print('2. 12x12 (средний)');
@@ -90,13 +109,24 @@ class Game {
     return ships;
   }
 
-  /// Размещение кораблей игрока
-  void placeShips(Player player) {
+  /// Размещение кораблей игрока (асинхронное с использованием изолятов)
+  Future<void> placeShips(Player player) async {
     clearConsole();
     print('${player.name}, разместите свои корабли!\n');
     displayBoard(player, showShips: true);
 
     List<Ship> shipsToPlace = getShipsToPlace();
+
+    // Получаем список занятых ячеек для изолята
+    List<List<int>> getOccupiedCells() {
+      List<List<int>> occupied = [];
+      for (var ship in player.ships) {
+        for (var cell in ship.cells) {
+          occupied.add([cell.row, cell.col]);
+        }
+      }
+      return occupied;
+    }
 
     for (var ship in shipsToPlace) {
       bool placed = false;
@@ -133,14 +163,36 @@ class Game {
         }
 
         bool isHorizontal = direction == 'h';
-        placed = player.placeShip(ship, row, col, isHorizontal);
-
-        if (!placed) {
-          print('Нельзя разместить корабль здесь. Попробуйте другие координаты.');
+        
+        // Используем изолят для проверки размещения (для демонстрации)
+        // В реальности для простых проверок это может быть избыточно,
+        // но это демонстрирует использование изолятов
+        print('Проверка размещения корабля...');
+        final placementData = ShipPlacementData(
+          boardSize: boardSize,
+          shipSize: ship.size,
+          row: row,
+          col: col,
+          isHorizontal: isHorizontal,
+          occupiedCells: getOccupiedCells(),
+        );
+        
+        final result = await IsolateService.validateShipPlacement(placementData);
+        
+        if (result.isValid) {
+          // Размещаем корабль используя метод Player (который также проверяет)
+          placed = player.placeShip(ship, row, col, isHorizontal);
+          
+          if (placed) {
+            eventService.emitShipPlaced(player.name, ship.name);
+            clearConsole();
+            print('${player.name}, разместите свои корабли!\n');
+            displayBoard(player, showShips: true);
+          } else {
+            print('Нельзя разместить корабль здесь. Попробуйте другие координаты.');
+          }
         } else {
-          clearConsole();
-          print('${player.name}, разместите свои корабли!\n');
-          displayBoard(player, showShips: true);
+          print('Нельзя разместить корабль здесь. Попробуйте другие координаты.');
         }
       }
     }
@@ -174,9 +226,9 @@ class Game {
     displayBoard(opponent!, showShips: false);
   }
 
-  /// Ход игрока
+  /// Ход игрока (асинхронный)
   /// Возвращает true, если игра продолжается, false если игра окончена
-  bool makeMove() {
+  Future<bool> makeMove() async {
     clearConsole();
     print('Ход игрока: ${currentPlayer!.name}\n');
     displayBothBoards();
@@ -210,34 +262,58 @@ class Game {
       AttackResult result = opponent!.attack(row, col);
       validMove = true;
 
-      clearConsole();
-      print('Ход игрока: ${currentPlayer!.name}\n');
-      displayBothBoards();
-
+      // Отправляем событие атаки
+      String resultMessage = '';
       switch (result) {
         case AttackResult.hit:
-          print('Попадание!');
+          resultMessage = 'Попадание!';
+          eventService.emitAttackMade(currentPlayer!.name, row, col, 'Попадание');
           break;
         case AttackResult.destroyed:
-          print('Корабль уничтожен!');
+          resultMessage = 'Корабль уничтожен!';
+          eventService.emitAttackMade(currentPlayer!.name, row, col, 'Корабль уничтожен');
+          eventService.emitShipDestroyed(currentPlayer!.name, 'Корабль');
           break;
         case AttackResult.miss:
-          print('Промах!');
+          resultMessage = 'Промах!';
+          eventService.emitAttackMade(currentPlayer!.name, row, col, 'Промах');
           break;
         case AttackResult.invalid:
-          print('Неверные координаты. Попробуйте снова.');
+          resultMessage = 'Неверные координаты. Попробуйте снова.';
           validMove = false;
           break;
         case AttackResult.alreadyAttacked:
-          print('Вы уже атаковали эту ячейку. Попробуйте снова.');
+          resultMessage = 'Вы уже атаковали эту ячейку. Попробуйте снова.';
           validMove = false;
           break;
       }
+
+      clearConsole();
+      print('Ход игрока: ${currentPlayer!.name}\n');
+      displayBothBoards();
+      print(resultMessage);
 
       if (validMove) {
         // Проверка на победу
         if (opponent!.hasLost()) {
           print('\n🎉 ${currentPlayer!.name} победил! Все корабли противника уничтожены!');
+          eventService.emitGameEnded(currentPlayer!.name);
+          
+          // Обновляем статистику игроков асинхронно
+          await PlayerFileService.updatePlayerStatsAfterGame(
+            currentPlayer!.name,
+            true,
+          );
+          await PlayerFileService.updatePlayerStatsAfterGame(
+            opponent!.name,
+            false,
+          );
+          
+          // Показываем статистику
+          print('\n--- Статистика игроков ---');
+          await PlayerFileService.displayPlayerStats(currentPlayer!.name);
+          await PlayerFileService.displayPlayerStats(opponent!.name);
+          
           return false; // Игра окончена
         }
 
@@ -248,6 +324,8 @@ class Game {
         Player? temp = currentPlayer;
         currentPlayer = opponent;
         opponent = temp;
+        
+        eventService.emitPlayerTurn(currentPlayer!.name);
 
         clearConsole();
         print('Теперь ходит: ${currentPlayer!.name}');
@@ -260,9 +338,15 @@ class Game {
     return true; // Игра продолжается (на случай, если цикл завершится)
   }
 
-  /// Статический метод для запуска игры
-  static void startGame() {
+  /// Статический метод для запуска игры (асинхронный)
+  static Future<void> startGame() async {
     print('=== МОРСКОЙ БОЙ ===\n');
+
+    // Инициализация изолята
+    await IsolateService.initialize();
+    
+    // Инициализация директории для данных игроков
+    await PlayerFileService.initializeDirectory();
 
     // Ввод имен игроков
     print('Введите имя первого игрока: ');
@@ -270,8 +354,19 @@ class Game {
     print('Введите имя второго игрока: ');
     String? player2Name = stdin.readLineSync() ?? 'Игрок 2';
 
+    // Загружаем или создаём статистику игроков
+    print('\nЗагрузка статистики игроков...');
+    final player1Stats = await PlayerFileService.getOrCreatePlayerStats(player1Name);
+    final player2Stats = await PlayerFileService.getOrCreatePlayerStats(player2Name);
+    
+    print('\n--- Статистика игроков ---');
+    print(player1Stats);
+    print(player2Stats);
+    print('\nНажмите Enter для продолжения...');
+    stdin.readLineSync();
+
     // Выбор размера поля
-    int? size = selectBoardSize();
+    int? size = await selectBoardSize();
     if (size == null) {
       size = 10;
     }
@@ -283,15 +378,24 @@ class Game {
       boardSize: size,
     );
 
-    // Размещение кораблей
-    game.placeShips(game.player1);
-    game.placeShips(game.player2);
+    // Отправляем событие начала игры
+    game.eventService.emitGameStarted(player1Name, player2Name);
 
-    // Игровой цикл
+    // Размещение кораблей (асинхронное)
+    await game.placeShips(game.player1);
+    await game.placeShips(game.player2);
+
+    // Отправляем событие первого хода
+    game.eventService.emitPlayerTurn(game.currentPlayer!.name);
+
+    // Игровой цикл (асинхронный)
     bool gameContinues = true;
     while (gameContinues && !game.player1.hasLost() && !game.player2.hasLost()) {
-      gameContinues = game.makeMove();
+      gameContinues = await game.makeMove();
     }
+    
+    // Освобождение ресурсов
+    game.dispose();
   }
 }
 
